@@ -411,15 +411,37 @@ restarted, `ping 10.100.0.1` worked — but `ping vps.ulno.mesh` answered
 
 **Decision.** `resolvectl dns`/`domain` attach to the *interface*, not to the
 resolver. Every Nebula start creates a new `nebula1` device, so the per-link
-settings are dropped on **any** restart (systemd restart, firefighter push,
-`relay local`, binary update). The boot hook (`nebula-manager-resolved.service`)
-now carries `PartOf=nebula.service`, so systemd restarts it with the service,
-and every path that restarts Nebula — `fleet ssh`, `fleet update`, `relay local`,
-the batch service restart — nudges the hook afterwards for hosts that still have
-the old unit.
+settings are dropped on **any** restart (systemd restart, firewall push,
+`relay local`, binary update). The hook (`nebula-manager-resolved.service`) is
+bound to the Nebula unit for its whole lifecycle:
 
-**Consequences.** A restart costs a second or two more (`ExecStartPre=sleep 2`)
-and idle DNS state is not preserved. Hosts without `systemd-resolved` are not
-affected (no hook, no nudge). When a new restart path is added, it must call
-`dns_reapply_after_restart` — or rely on `PartOf` if it really restarts
-`nebula.service` through systemd.
+```ini
+After=<unit>
+BindsTo=<unit>
+PartOf=<unit>
+[Install]
+WantedBy=<unit>
+```
+
+so a start pulls it in (`WantedBy`), a stop takes it down (`BindsTo`), and a
+restart does both. Its `ExecStart` waits for the tun device (`ip link show
+<dev>`, 10 × 0.5 s) instead of a fixed `sleep 2`, because the unit is
+`Type=simple` and returns before the device exists. The unit is written `0644`
+(`mktemp` gives `0600`, which makes systemd warn about a world-inaccessible
+file), and installation does `daemon-reload` → `disable` (drop an old version's
+`multi-user.target` link) → `enable --now`. Every path that restarts Nebula —
+`fleet ssh`, `fleet update`, `relay local`, the batch service restart — still
+nudges the hook afterwards, which is what repairs hosts that carry the older
+`PartOf`-only unit.
+
+**Consequences.** A restart costs up to ~5 s in the worst case (the readiness
+loop exits as soon as the device appears, so normally a fraction of a second),
+and idle DNS state is not preserved. `WantedBy=<unit>` replaces
+`WantedBy=multi-user.target`: the hook must not be started before Nebula (with
+`BindsTo`, starting it alone fails), so boot-time application happens through
+the service. Hosts without `systemd-resolved` are not affected (no hook, no
+nudge). When a new restart path is added, it must call
+`dns_reapply_after_restart` — or rely on `PartOf`/`WantedBy` if it really
+restarts `nebula.service` through systemd. The unit generator refuses
+interface/domain/IP values outside `[A-Za-z0-9._:@/-]`, because they are
+interpolated into the `sh -c` line.

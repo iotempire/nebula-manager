@@ -90,14 +90,34 @@ out="$(NEBULA_NO_PROMPT=1 NEBULA_DIR="$CLIENT" configure_client_dns --persist 2>
 assert_eq "client DNS persist succeeds" "$rc" "0"
 assert_contains "persist installs the resolver unit" "$(cat "$SUDO_LOG")" "nebula-manager-resolved.service"
 assert_contains "persist enables the resolver unit" "$(cat "$SUDO_LOG")" "systemctl enable --now"
+assert_contains "the unit is installed world-readable" "$(cat "$SUDO_LOG")" \
+    "chmod 0644 /etc/systemd/system/nebula-manager-resolved.service"
 
-# The hook must be restarted together with nebula.service: a restart creates a
-# new tun device, and the per-link resolvectl settings die with the old one.
+# The hook must follow nebula.service through its whole lifecycle: a restart
+# creates a new tun device, and the per-link resolvectl settings die with the
+# old one. BindsTo/PartOf stop+start it, WantedBy starts it with the service,
+# and the readiness loop waits for the device instead of a fixed sleep.
 unit_body="$(_dns_resolved_unit_body lo theprof.mesh /usr/bin/resolvectl nebula.service 10.100.0.1)"
 assert_contains "the boot hook is ordered after the service" "$unit_body" "After=nebula.service"
+assert_contains "the boot hook is bound to the service" "$unit_body" "BindsTo=nebula.service"
 assert_contains "the boot hook is restarted with the service" "$unit_body" "PartOf=nebula.service"
+assert_contains "the boot hook is pulled in by the service" "$unit_body" "WantedBy=nebula.service"
+assert_contains "the boot hook waits for the tun device" "$unit_body" "link show lo"
+assert_contains "the readiness loop is bounded" "$unit_body" "sleep 0.5"
+assert_not_contains "no fixed sleep hack" "$unit_body" "ExecStartPre"
 assert_contains "the boot hook reapplies the DNS server" "$unit_body" "resolvectl dns lo 10.100.0.1"
 assert_contains "the boot hook reapplies the mesh suffix" "$unit_body" "resolvectl domain lo ~theprof.mesh"
+
+# The binding is dynamic: an instance unit (nebula@mesh.service) is honoured.
+unit_body2="$(_dns_resolved_unit_body lo theprof.mesh /usr/bin/resolvectl 'nebula@mesh.service' 10.100.0.1)"
+assert_contains "instance units are bound" "$unit_body2" "BindsTo=nebula@mesh.service"
+assert_contains "instance units pull the hook in" "$unit_body2" "WantedBy=nebula@mesh.service"
+assert_not_contains "no multi-user.target install key" "$unit_body2" "WantedBy=multi-user.target"
+
+# A value that could break out of the sh -c line is refused before writing.
+out="$(NEBULA_NO_PROMPT=1 _dns_install_resolved_unit 'bad iface' theprof.mesh 10.100.0.1 2>&1)"; rc=$?
+assert_ne "an unsafe interface name is refused" "$rc" "0"
+assert_contains "the refusal explains itself" "$out" "Refusing to build the DNS unit"
 
 # --- the interactive action menu actually reaches the action -----------------
 : > "$SUDO_LOG"

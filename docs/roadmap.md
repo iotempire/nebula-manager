@@ -53,11 +53,14 @@ for manual confirmation need a real Windows/macOS/Android/iOS host.
       validates and restarts. `fleet bundle` renders the archives, `fleet serve`
       publishes them over HTTP (read-only, copyparty password, python fallback)
       and `fleet croc` shares them one receiver at a time with croc's own code.
-- [x] **Mesh DNS survives a restart** – `nebula-manager-resolved.service` has
-      `PartOf=nebula.service`, so systemd restarts it with Nebula, and
-      `fleet ssh`/`fleet update`/`relay local` nudge it after a restart for hosts
-      that still carry the old unit (a new tun device drops the per-link DNS
-      settings). See [ADR-19](decisions.md) and [dns.md](dns.md).
+- [x] **Mesh DNS follows the service lifecycle** –
+      `nebula-manager-resolved.service` is bound to the Nebula unit
+      (`After`/`BindsTo`/`PartOf`, `WantedBy=<unit>`), waits for the tun device
+      on start (instead of a fixed `sleep 2`), is installed `0644` with
+      `daemon-reload` + `enable --now`, and `fleet ssh`/`fleet update`/`relay
+      local` nudge it after a restart for hosts that still carry the old unit
+      (a new tun device drops the per-link DNS settings). See
+      [ADR-19](decisions.md) and [dns.md](dns.md).
 - [x] **Serial SSH updates** – `fleet update --select …` pushes the same
       firewall/relay/config change to every selected node, one host after the
       other, with a result table. `--short` uses the first label of the
@@ -221,6 +224,60 @@ independently; promote to a checkbox above when it is actually planned.
 - `test_relay.sh` covers the CLI paths; a small fixture-based test for
   `relay_apply_to_config` against the **real** Nebula binary would catch future
   YAML shape regressions (skipped when `nebula` is absent).
+
+---
+
+## Before the Python frame (prep checklist)
+
+Agreed direction: bash stays the **engine and the deployable artefact**; a Python
+core (Textual TUI, later a web UI, multi-admin store) grows behind the same CLI
+(see the language/architecture discussion, to be recorded as ADR-20). Do these
+simplifications **first**, so the Python side has a clean, testable seam.
+
+**P0 — define the seam (≈2½ days)**
+
+- [ ] **`--json` + one `emit` layer for the read-only commands** (`cert list`,
+      `status`, `diag`, `cert relay --show`, `policy explain`, `fleet probe`).
+      Enables differential tests bash↔Python and is what the web UI will need.
+- [ ] **Replace the `SEL_FILES/SEL_NAMES/SEL_IPS/SEL_GROUPS` parallel arrays**
+      with one record stream (`cert_select_tsv`, `cert_select_each`), keeping a
+      thin `SEL_*` shim during the migration.
+- [ ] **Write down the per-node state schema** (`node-relay.tsv`,
+      `node-firewall.tsv`, policy packs, `<name>.yml`, `nebula-manager.conf`) as
+      one model with accessor functions instead of ad-hoc reads.
+
+**P1 — de-duplicate what already bit us (≈3 days)**
+
+- [ ] **One fleet apply builder**: upload as the user to `/tmp`, then one remote
+      script (passed as an argument, never stdin) doing backup → install →
+      `nebula -test` → restart → DNS hook; `-tt` only when sudo needs it. Removes
+      the base64-argument machinery and the separate staged-read path.
+- [ ] **One path-picking helper** (`ui_menu_or_text`, `ui_choose_or_path`,
+      `_fleet_ask_config_file`, workspace selector → `ui_pick`).
+- [ ] **One menu table per menu** (id/label/subtitle/keywords/handler) instead of
+      the array + keyword index in `lib/ui.sh` + dispatch `case` in
+      `nebula-manager`.
+
+**P2 — hygiene the Python tests inherit (≈1–2 days)**
+
+- [ ] **Consolidate the mocks** into `tests/mocks/*.sh` + `mock_enable`.
+- [ ] **Trim env-variable sprawl** into one documented set plus a `NM_TEST=1`
+      preset (`NEBULA_UI`, `UI_MENU_*`, `USE_COLOR/ICONS`, `CERT_DIR_*`,
+      `DEBUG`/`-l`, `NEBULA_RELAY`).
+- [ ] **Delete legacy compat paths** (`config.yml.template` fallback, `server`
+      alias, `--ask-auth`/`--ask-password`, invalid `accept` actions, unused
+      helpers).
+- [ ] **One module manifest** (`modules.list`) consumed by `nebula-manager`,
+      `build_single.sh`, `tests/helpers.sh` and the sha256 target.
+
+**Retire whiptail/dialog** (prerequisite, independent of Python): plain numbered
+menus everywhere, keep one plain **directory browser** for picking a folder, and
+keep the `ui_menu`/`ui_input`/`ui_yesno`/`ui_checklist` signatures as the seam a
+Textual front-end will implement later.
+
+**Explicitly not before the Python frame:** rewriting the bundle installers
+(permanent sh/ps1 contract), a daemon/server mode, SQLite, renaming, or Textual
+parity for colours/icons.
 
 ---
 

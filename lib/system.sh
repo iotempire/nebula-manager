@@ -2954,25 +2954,36 @@ configure_lighthouse_dns() {
     _dns_offer_restart
 }
 
+# _dns_unit_ident <value> ; values that may be interpolated into the unit's
+# `sh -c` line must not carry spaces or shell metacharacters.
+_dns_unit_ident() {
+    [[ "$1" =~ ^[A-Za-z0-9._:@/-]+$ ]]
+}
+
 # Print the body of the oneshot unit that reapplies per-interface DNS.
-# PartOf= is what makes it survive a service restart: the tun device is
-# recreated on every start, and with it the per-link resolvectl settings.
+#
+# Lifecycle: the per-link resolvectl settings live on the tun device, which
+# nebula re-creates on every start. Binding the hook to the unit (BindsTo +
+# PartOf + WantedBy) is what makes it run again on start AND restart; the
+# interface-readiness loop replaces the old fixed `sleep 2`, because
+# nebula.service is Type=simple and returns before the device exists.
 _dns_resolved_unit_body() {
     local iface="$1" domain="$2" rc="$3" service="$4"; shift 4
     local -a ips=("$@")
+    local ip_bin
+    ip_bin="$(command -v ip 2>/dev/null || echo /sbin/ip)"
     printf '[Unit]\n'
     printf 'Description=Apply Nebula DNS settings to systemd-resolved\n'
     printf 'After=%s\n' "$service"
-    printf 'PartOf=%s\n' "$service"
-    printf 'Wants=%s\n\n' "$service"
+    printf 'BindsTo=%s\n' "$service"
+    printf 'PartOf=%s\n\n' "$service"
     printf '[Service]\n'
     printf 'Type=oneshot\n'
-    printf 'ExecStartPre=-/usr/bin/sleep 2\n'
-    printf 'ExecStart=-%s dns %s %s\n' "$rc" "$iface" "${ips[*]}"
-    printf 'ExecStart=-%s domain %s ~%s\n' "$rc" "$iface" "$domain"
-    printf 'RemainAfterExit=yes\n\n'
+    printf 'RemainAfterExit=yes\n'
+    printf "ExecStart=/bin/sh -c 'i=0; while [ \$i -lt 10 ]; do %s link show %s >/dev/null 2>&1 && break; i=\$((i+1)); sleep 0.5; done; %s dns %s %s && %s domain %s ~%s'\n\n" \
+        "$ip_bin" "$iface" "$rc" "$iface" "${ips[*]}" "$rc" "$iface" "$domain"
     printf '[Install]\n'
-    printf 'WantedBy=multi-user.target\n'
+    printf 'WantedBy=%s\n' "$service"
 }
 
 # After any nebula restart the tun device (and its per-link DNS settings) is
@@ -2992,6 +3003,13 @@ _dns_install_resolved_unit() {
     local -a ips=("$@")
     local rc; rc="$(command -v resolvectl)"
     local service; service="$(basename "${NEBULA_SERVICE:-nebula.service}")"
+    local v
+    for v in "$iface" "$domain" "$service" "$rc" "${ips[@]}"; do
+        _dns_unit_ident "$v" || {
+            log_error "Refusing to build the DNS unit from an unsafe value: '$v'"
+            return 1
+        }
+    done
     local tmp; tmp="$(mktemp)"
     _dns_resolved_unit_body "$iface" "$domain" "$rc" "$service" "${ips[@]}" > "$tmp"
     local dest="/etc/systemd/system/nebula-manager-resolved.service"
@@ -2999,9 +3017,15 @@ _dns_install_resolved_unit() {
         rm -f "$tmp"; return 1
     fi
     rm -f "$tmp"
+    # 0600 from mktemp would make systemd complain about a world-inaccessible unit.
+    elevate_why "make the Nebula DNS unit readable ($dest)" chmod 0644 "$dest" || return 1
     elevate_why "reload systemd for the Nebula DNS unit" systemctl daemon-reload || return 1
+    # Drop install links from an older version (WantedBy=multi-user.target), so
+    # the hook is not started twice and only follows the service.
+    elevate_why "reset the Nebula DNS unit's install links" \
+        systemctl disable nebula-manager-resolved.service >/dev/null 2>&1 || true
     elevate_why "enable and start the Nebula DNS unit" systemctl enable --now nebula-manager-resolved.service || return 1
-    log_success "Installed $dest (reapplies DNS on boot and after $service restarts)."
+    log_success "Installed $dest (runs with $service: on start and on every restart)."
 }
 
 # Client: point systemd-resolved at the lighthouse for the mesh DNS suffix.

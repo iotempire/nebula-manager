@@ -57,10 +57,14 @@ assert_contains "PowerShell installer elevates"   "$(cat "$ps1")" "RunAs"
 assert_contains "PowerShell installer diffs"      "$(cat "$ps1")" "diff --no-index"
 assert_contains "PowerShell installer can skip"   "$(cat "$ps1")" "NoStart"
 
-# The DNS hook the shell installer writes must survive a service restart
-# (a restart recreates the tun device and drops its per-link DNS settings).
-assert_contains "shell installer couples the DNS hook to the service" \
-    "$(cat "$unpack/install.sh")" "PartOf=%s"
+# The DNS hook the shell installer writes must follow the service through its
+# whole lifecycle (a restart re-creates the tun device and drops per-link DNS).
+installer_src="$(cat "$unpack/install.sh")"
+assert_contains "shell installer couples the DNS hook to the service" "$installer_src" "PartOf=%s"
+assert_contains "shell installer binds the DNS hook" "$installer_src" "BindsTo=%s"
+assert_contains "shell installer installs the hook with the unit" "$installer_src" "WantedBy=%s"
+assert_contains "shell installer waits for the tun device" "$installer_src" "link show %s"
+assert_contains "shell installer makes the unit readable" "$installer_src" "chmod 644"
 
 # --- install into a user-owned directory (no sudo, no service) --------------
 target="$SANDBOX/client"

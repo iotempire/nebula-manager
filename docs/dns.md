@@ -39,10 +39,27 @@ sudo resolvectl dns nebula1 10.100.0.1
 sudo resolvectl domain nebula1 '~theprof.mesh'
 ```
 
-Option 2 also installs `nebula-manager-resolved.service`, which reapplies the
-settings after `nebula.service` starts **and after every restart**: the unit has
-`PartOf=nebula.service`, so systemd restarts it together with Nebula. Only the
-mesh suffix is routed to Nebula, so public DNS keeps working.
+Option 2 also installs `nebula-manager-resolved.service`. The unit is **bound to
+the Nebula unit**, so it runs whenever Nebula starts and re-runs on every
+restart:
+
+```ini
+[Unit]
+After=nebula.service
+BindsTo=nebula.service
+PartOf=nebula.service
+[Install]
+WantedBy=nebula.service
+```
+
+Its `ExecStart` waits for the tun device (`ip link show nebula1`, up to 5 s)
+before applying the two `resolvectl` calls — `nebula.service` is
+`Type=simple`, so it returns before the interface exists. The unit is installed
+`0644` (a `mktemp`-derived `0600` makes systemd complain about a
+world-inaccessible unit), and installing it runs `daemon-reload`, drops the
+previous version's install links (`systemctl disable`) and then
+`systemctl enable --now`, so the `nebula.service.wants/` symlink points at the
+hook. Only the mesh suffix is routed to Nebula, so public DNS keeps working.
 
 **Why this matters.** `resolvectl dns`/`domain` attach to the interface, not to
 the resolver. Every Nebula start creates a new `nebula1` device, so any restart

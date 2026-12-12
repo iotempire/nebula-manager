@@ -474,27 +474,37 @@ install_resolved_hook() {
     local iface="$1" domain="$2"; shift 2
     local -a ips=("$@")
     local rc; rc="$(command -v resolvectl)" || return 0
+    # Never interpolate unvalidated values into the unit's `sh -c` line.
+    local v ip_bin
+    ip_bin="$(command -v ip 2>/dev/null || echo /sbin/ip)"
+    for v in "$iface" "$domain" "$SVC" "$rc" "$ip_bin" "${ips[@]}"; do
+        [[ "$v" =~ ^[A-Za-z0-9._:@/-]+$ ]] || { warn "unsafe value in the DNS unit: '$v'"; return 1; }
+    done
     local tmp; tmp="$(mktemp)"
     {
         printf '[Unit]\n'
         printf 'Description=Apply Nebula DNS settings to systemd-resolved\n'
         printf 'After=%s\n' "$SVC"
-        printf 'PartOf=%s\n' "$SVC"
-        printf 'Wants=%s\n\n' "$SVC"
+        printf 'BindsTo=%s\n' "$SVC"
+        printf 'PartOf=%s\n\n' "$SVC"
         printf '[Service]\n'
         printf 'Type=oneshot\n'
-        printf 'ExecStartPre=-/usr/bin/sleep 2\n'
-        printf 'ExecStart=-%s dns %s %s\n' "$rc" "$iface" "${ips[*]}"
-        printf 'ExecStart=-%s domain %s ~%s\n' "$rc" "$iface" "$domain"
-        printf 'RemainAfterExit=yes\n\n'
+        printf 'RemainAfterExit=yes\n'
+        # nebula.service is Type=simple: it returns before the tun device exists.
+        printf "ExecStart=/bin/sh -c 'i=0; while [ \$i -lt 10 ]; do %s link show %s >/dev/null 2>&1 && break; i=\$((i+1)); sleep 0.5; done; %s dns %s %s && %s domain %s ~%s'\n\n" \
+            "$ip_bin" "$iface" "$rc" "$iface" "${ips[*]}" "$rc" "$iface" "$domain"
         printf '[Install]\n'
-        printf 'WantedBy=multi-user.target\n'
+        printf 'WantedBy=%s\n' "$SVC"
     } > "$tmp"
     local dest="/etc/systemd/system/nebula-manager-resolved.service"
     if asroot cp "$tmp" "$dest"; then
+        # mktemp is 0600; systemd warns about world-inaccessible unit files.
+        asroot chmod 644 "$dest" || warn "could not chmod 644 $dest"
         asroot systemctl daemon-reload >/dev/null 2>&1 || true
+        # Drop links from an older version (WantedBy=multi-user.target).
+        asroot systemctl disable nebula-manager-resolved.service >/dev/null 2>&1 || true
         if asroot systemctl enable --now nebula-manager-resolved.service >/dev/null 2>&1; then
-            say "Installed $dest (reapplies mesh DNS on boot and after $SVC restarts)"
+            say "Installed $dest (runs with $SVC: on start and on every restart)"
         else
             warn "could not enable nebula-manager-resolved.service"
         fi
