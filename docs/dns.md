@@ -70,6 +70,36 @@ would silently drop mesh name resolution — `ping vps.ulno.mesh` then fails wit
 `PartOf=`; `nebula-manager fleet ssh`/`fleet update` restart the hook explicitly
 after a service restart, and `nebula-manager dns persist` rewrites the unit.
 
+### The other way mesh DNS goes missing: a legacy global drop-in
+
+Hosts set up by hand before the per-link hook carry a *global* drop-in:
+
+```ini
+# /etc/systemd/resolved.conf.d/nebula.conf
+[Resolve]
+DNS=10.100.0.1
+Domains=~ulno.mesh
+```
+
+This points the resolver itself (not the link) at the overlay. While the tunnel
+is down — during a Nebula restart, a network change, a lighthouse blip —
+lookups wait on 10.100.0.1, so the host looks like “DNS is broken”, including
+Nebula's own `static_host_map` lookup (`lookup vps.ulno.net: i/o timeout` in the
+journal). `dns status` names it:
+
+```text
+Global DNS:   10.100.0.1 in /etc/systemd/resolved.conf.d/nebula.conf (legacy global entry - every lookup waits for the tunnel; prefer per-link DNS)
+Resolver DNS: <not configured>
+Boot hook:    not installed
+```
+
+Fix: remove the drop-in, `sudo systemctl restart systemd-resolved`, then
+`sudo nebula-manager dns persist` so the server is bound to the link only.
+
+`dns status` also works **without sudo** when `/etc/nebula/config.yml` is
+service-owned: it reads the workspace copy `<cert-dir>/<name>.yml` instead
+(the certificate `.crt` is world-readable and names the node).
+
 ### Bundles set it up on install
 
 A client bundle carries `nebula-dns.conf` (mesh suffix + lighthouse overlay

@@ -77,6 +77,28 @@ out="$(FAKE_RESOLVE_CONFIG=1 NEBULA_DIR="$CLIENT" dns_status 2>&1)"
 assert_contains "status shows configured DNS" "$out" "Resolver DNS: 10.100.0.1"
 assert_contains "status shows configured suffix" "$out" "DNS suffix:   ~theprof.mesh"
 
+# A service-owned config (0600 nobody/root) is unreadable for the user: fall
+# back to the workspace copy next to the certificate instead of failing.
+LOCKED="$SANDBOX/locked"; mkdir -p "$LOCKED"
+cp "$CLIENT/config.yml" "$LOCKED/config.yml"; chmod 000 "$LOCKED/config.yml"
+: > "$LOCKED/client.theprof.mesh.crt"
+WS2="$SANDBOX/ws2"; mkdir -p "$WS2"
+cp "$CLIENT/config.yml" "$WS2/client.theprof.mesh.yml"
+out="$(NEBULA_NO_PROMPT=1 NEBULA_DIR="$LOCKED" CERT_DIR_OVERRIDE="$WS2" dns_status 2>&1)"; rc=$?
+assert_eq "status works with an unreadable live config" "$rc" "0"
+assert_contains "status says it used the workspace copy" "$out" "workspace copy - the live file is service-owned"
+assert_contains "status still knows the lighthouse" "$out" "Lighthouse:   10.100.0.1"
+assert_file "the workspace copy is not deleted" "$WS2/client.theprof.mesh.yml"
+
+# A legacy *global* resolved.conf entry points every lookup at the tunnel.
+RESD="$SANDBOX/resolved"; mkdir -p "$RESD/resolved.conf.d"
+printf '[Resolve]\nDNS=10.100.0.1\nDomains=~theprof.mesh\n' > "$RESD/resolved.conf.d/nebula.conf"
+out="$(NEBULA_RESOLVED_DIR="$RESD" NEBULA_DIR="$CLIENT" dns_status 2>&1)"
+assert_contains "status flags a legacy global DNS entry" "$out" "Global DNS:   10.100.0.1 in $RESD/resolved.conf.d/nebula.conf"
+assert_contains "the global warning explains the downside" "$out" "prefer per-link DNS"
+out="$(NEBULA_RESOLVED_DIR="$SANDBOX/empty-resolved" NEBULA_DIR="$CLIENT" dns_status 2>&1)"
+assert_not_contains "no global warning without a drop-in" "$out" "Global DNS:"
+
 : > "$SUDO_LOG"
 out="$(NEBULA_DIR="$CLIENT" configure_client_dns 2>&1)"; rc=$?
 assert_eq "client DNS setup succeeds" "$rc" "0"

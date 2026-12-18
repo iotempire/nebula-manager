@@ -2863,25 +2863,77 @@ _dns_mesh_domain() {
     [[ "$name" == *.* ]] && printf '%s\n' "${name#*.}"
 }
 
+# _dns_workspace_config <live-config> ; when the live config is service-owned
+# (0600 nobody/root) fall back to the workspace copy next to the certificate.
+# The .crt is world-readable, so its name identifies the node.
+_dns_workspace_config() {
+    local live="$1" dir cert name store
+    dir="$(dirname "$live")"
+    for cert in "$dir"/*.crt; do
+        [[ -f "$cert" ]] || continue
+        name="$(basename "$cert" .crt)"
+        [[ "$name" == "ca" ]] && continue
+        store="$(resolve_cert_dir 2>/dev/null)/$name.yml"
+        [[ -f "$store" ]] && { printf '%s\n' "$store"; return 0; }
+    done
+    return 1
+}
+
+# _dns_global_resolver_file <ip> ; file under resolved.conf(.d) that still
+# points the resolver at this mesh DNS server *globally* (legacy shape: makes
+# every lookup depend on the tunnel instead of only the mesh suffix).
+_dns_global_resolver_file() {
+    local ip="$1" f dir="${NEBULA_RESOLVED_DIR:-/etc/systemd}"
+    [[ -n "$ip" ]] || return 1
+    for f in "$dir/resolved.conf" "$dir"/resolved.conf.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        # One DNS= line, comma/space separated entries (e.g. "DNS=10.100.0.1 1.1.1.1").
+        if grep -E '^[[:space:]]*DNS=' "$f" 2>/dev/null \
+                | sed 's/^[[:space:]]*DNS=//' | tr ', ' '\n\n' \
+                | grep -qxF -- "$ip"; then
+            printf '%s\n' "$f"; return 0
+        fi
+    done
+    return 1
+}
+
 dns_status() {
     local source; source="$(_dns_config_source)"
     [[ -f "$source" ]] || { log_error "Nebula config not found: $source"; return 1; }
-    local cfg; cfg="$(readable_nebula_config "$source")" || {
-        log_error "Cannot read Nebula config at $source."
-        return 1
-    }
-    local tmp=""; [[ "$cfg" != "$source" ]] && tmp="$cfg"
+    local cfg tmp="" note=""
+    cfg="$(readable_nebula_config "$source" 2>/dev/null || true)"
+    if [[ -z "$cfg" || ! -f "$cfg" ]]; then
+        local ws
+        if ws="$(_dns_workspace_config "$source")"; then
+            cfg="$ws"
+            note=" (workspace copy - the live file is service-owned)"
+        else
+            log_error "Cannot read Nebula config at $source."
+            log_info "Run from a terminal with sudo once, or keep <name>.yml in the certificate workspace."
+            return 1
+        fi
+    elif [[ "$cfg" != "$source" ]]; then
+        # readable_nebula_config returned a temporary copy; remove it at the end.
+        tmp="$cfg"
+    fi
     local role iface ip domain lh
     role="$(_dns_role "$cfg")"
     iface="$(iface_from_config "$cfg")"; iface="${iface:-nebula1}"
     ip="$(iface_ip "$iface" 2>/dev/null | cut -d/ -f1)"
     domain="$(_dns_mesh_domain "$cfg")"
     lh="$(_dns_lh_ips "$cfg" | paste -sd, -)"
-    printf 'Config:       %s\n' "$source"
+    printf 'Config:       %s%s\n' "$source" "$note"
     printf 'Role:         %s\n' "$role"
     printf 'Interface:    %s%s\n' "$iface" "${ip:+ ($ip)}"
     printf 'Lighthouse:   %s\n' "${lh:-none}"
     printf 'Mesh domain:  %s\n' "${domain:-unknown}"
+    local _lh_ip _gfile
+    for _lh_ip in ${lh//,/ }; do
+        if _gfile="$(_dns_global_resolver_file "$_lh_ip")"; then
+            printf 'Global DNS:   %s in %s (legacy global entry - every lookup waits for the tunnel; prefer per-link DNS)\n' "$_lh_ip" "$_gfile"
+            break
+        fi
+    done
     if [[ "$role" == lighthouse ]]; then
         printf 'serve_dns:    %s\n' "$(grep -qE '^[[:space:]]*serve_dns:[[:space:]]*true' "$cfg" && echo enabled || echo disabled)"
     elif command -v resolvectl >/dev/null 2>&1; then
